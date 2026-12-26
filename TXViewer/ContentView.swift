@@ -3,7 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var model: AppModel
 
-    private let bg = Color(red: 0.07, green: 0.07, blue: 0.10)
+    private let bg = Color(red: 0.05, green: 0.05, blue: 0.063)
 
     var body: some View {
         ZStack {
@@ -24,7 +24,7 @@ struct ContentView: View {
                     .progressViewStyle(.circular)
                     .scaleEffect(1.3)
                     .tint(.white)
-                Text(model.statusText)
+                Text("正在启动…")
                     .font(.system(size: 15))
                     .foregroundColor(.white.opacity(0.75))
             }
@@ -49,15 +49,11 @@ struct ContentView: View {
                         .background(Color(red: 0.92, green: 0.24, blue: 0.30))
                         .clipShape(Capsule())
                 }
-                Button(action: { model.enterGuestMode() }) {
-                    Text("以游客模式进入")
-                        .font(.system(size: 14))
-                        .foregroundColor(.white.opacity(0.65))
-                }
             }
         case .ready(let url):
-            WebView(url: url, reloadTrigger: model.reloadTrigger)
-                .ignoresSafeArea()
+            WebView(url: url, token: model.token, reloadTrigger: model.reloadTrigger) {
+                model.handleTokenInvalid()
+            }
         }
     }
 }

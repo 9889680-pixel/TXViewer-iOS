@@ -1,20 +1,29 @@
 import Foundation
 import Network
 
-/// 本地回环 HTTP 代理（127.0.0.1）。
-/// 目的：
-///  1. 把页面请求转发到 https://txxkl7s60j.com；
-///  2. 对 main.dart.js 做一处改写，把请求体里的 token 固定成糖心 token；
-///  3. 让 flutter_service_worker.js 返回 404，避免 Service Worker 缓存未改写的 main.dart.js。
+/// 本地回环 HTTP 服务（127.0.0.1）：
+///  1. `GET /` 返回内置的糖心播放页 player.html（token 由 App 通过 WKUserScript 注入）；
+///  2. `GET/POST /proxy?url=...` 把播放页发出的跨域请求转发到真实地址：
+///     - 统一带 Dart UA（糖心 App 接口只认 Dart UA）；
+///     - 糖心 API 线路（7 条站点域名）遇到 502/503/网络错误时自动轮换下一条线路重试；
+///     - 响应补上 Access-Control-Allow-Origin: *，页面可直接读取。
 final class LocalProxyServer {
-    static let targetHost = "txxkl7s60j.com"
-    /// 原版 main.dart.js 的请求体 token 拼接表达式
-    static let tokenAnchor = "b=b!=null?b.e+\"_\"+b.a:\"\""
+    /// 用户 App 里的“站点域名”线路（糖心 App 接口）
+    static let apiHosts: [String] = [
+        "api.0yhxyky2v099lb9.com",
+        "w5r.ogrj4sml9o.com",
+        "voi.w9xntvyv4y.com",
+        "vtd.mjjvv8hckz.com",
+        "2uo.37qq1vajex.com",
+        "jnd.hkcch70le4.com",
+        "k0f.55txli9922.com"
+    ]
+    static let dartUA = "Dart/3.12 (dart:io)"
 
     private let queue = DispatchQueue(label: "com.txviewer.localproxy")
     private let session: URLSession
+    private let htmlData: Data
     private var listener: NWListener?
-    private var token: String = ""
     private(set) var port: UInt16 = 0
     private var readyCallback: ((UInt16) -> Void)?
     private var failCallback: ((String) -> Void)?
@@ -25,14 +34,16 @@ final class LocalProxyServer {
         config.urlCache = nil
         config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 180
+        config.timeoutIntervalForResource = 300
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
         session = URLSession(configuration: config)
-    }
-
-    func setToken(_ newToken: String) {
-        queue.async { self.token = newToken }
+        if let u = Bundle.main.url(forResource: "player", withExtension: "html"),
+           let d = try? Data(contentsOf: u) {
+            htmlData = d
+        } else {
+            htmlData = Data("<html><meta charset='utf-8'><body style='background:#0d0d10;color:#fff'>player.html missing</body></html>".utf8)
+        }
     }
 
     func start(ready: @escaping (UInt16) -> Void, failure: @escaping (String) -> Void) {
@@ -124,7 +135,7 @@ final class LocalProxyServer {
                     conn.cancel()
                     return
                 }
-                let method = parts[0]
+                let method = parts[0].uppercased()
                 let rawPath = parts[1]
 
                 var headerList: [(String, String)] = []
@@ -142,7 +153,7 @@ final class LocalProxyServer {
                     return
                 }
                 let body = buf.subdata(in: bodyStart..<(bodyStart + contentLength))
-                self.forward(conn: conn, method: method, path: rawPath, headers: headerList, body: body)
+                self.handle(conn: conn, method: method, path: rawPath, headers: headerList, body: body)
                 return
             }
             if isComplete || error != nil {
@@ -153,23 +164,67 @@ final class LocalProxyServer {
         }
     }
 
-    // MARK: - 转发
+    // MARK: - 路由
 
-    private func forward(conn: NWConnection, method: String, path: String, headers: [(String, String)], body: Data, attempt: Int = 0) {
+    private func handle(conn: NWConnection, method: String, path: String, headers: [(String, String)], body: Data) {
         let pathOnly = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
 
-        // 禁用 Service Worker，防止其缓存未改写的 main.dart.js
-        if pathOnly == "/flutter_service_worker.js" {
-            respond(conn, status: 404, reason: "Not Found", headers: [("Content-Type", "text/javascript")], body: Data("/* disabled */".utf8), headOnly: method == "HEAD")
+        if pathOnly == "/" || pathOnly == "/index.html" {
+            respond(conn, status: 200, reason: "OK",
+                    headers: [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store")],
+                    body: htmlData, headOnly: method == "HEAD")
+            return
+        }
+        if pathOnly == "/favicon.ico" {
+            respond(conn, status: 204, reason: "No Content", headers: [], body: Data(), headOnly: method == "HEAD")
+            return
+        }
+        if pathOnly == "/proxy" {
+            guard let target = Self.queryValue(path, "url"), !target.isEmpty else {
+                respond(conn, status: 400, reason: "Bad Request", headers: [("Content-Type", "text/plain")], body: Data("missing url".utf8), headOnly: false)
+                return
+            }
+            forward(conn: conn, method: method, target: target, headers: headers, body: body, attempt: 0)
+            return
+        }
+        respond(conn, status: 404, reason: "Not Found", headers: [("Content-Type", "text/plain")], body: Data("not found".utf8), headOnly: method == "HEAD")
+    }
+
+    static func queryValue(_ path: String, _ name: String) -> String? {
+        guard let qIndex = path.firstIndex(of: "?") else { return nil }
+        let q = path[path.index(after: qIndex)...]
+        for pair in q.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if kv.count == 2, String(kv[0]) == name {
+                return String(kv[1]).removingPercentEncoding
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 转发
+
+    private func forward(conn: NWConnection, method: String, target: String, headers: [(String, String)], body: Data, attempt: Int) {
+        guard var comps = URLComponents(string: target),
+              let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let originalHost = comps.host, !originalHost.isEmpty else {
+            respond(conn, status: 400, reason: "Bad Request", headers: [("Content-Type", "text/plain")], body: Data("bad url".utf8), headOnly: false)
+            return
+        }
+        let apiIndex = Self.apiHosts.firstIndex(of: originalHost)
+        if attempt > 0 {
+            if let idx = apiIndex {
+                comps.host = Self.apiHosts[(idx + attempt) % Self.apiHosts.count]
+            } else if attempt > 1 {
+                respond(conn, status: 502, reason: "Bad Gateway", headers: [("Content-Type", "text/plain")], body: Data("upstream failed".utf8), headOnly: method == "HEAD")
+                return
+            }
+        }
+        guard let url = comps.url else {
+            respond(conn, status: 400, reason: "Bad Request", headers: [("Content-Type", "text/plain")], body: Data("bad url".utf8), headOnly: false)
             return
         }
 
-        let tokenNow = token
-        let target = "https://" + Self.targetHost + (path.hasPrefix("/") ? path : "/" + path)
-        guard let url = URL(string: target) else {
-            respond(conn, status: 502, reason: "Bad Gateway", headers: [("Content-Type", "text/plain")], body: Data("bad url".utf8), headOnly: false)
-            return
-        }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 30
@@ -177,32 +232,30 @@ final class LocalProxyServer {
 
         let skip: Set<String> = [
             "host", "connection", "content-length", "accept-encoding", "proxy-connection",
-            "if-none-match", "if-modified-since", "keep-alive", "transfer-encoding"
+            "if-none-match", "if-modified-since", "keep-alive", "transfer-encoding",
+            "origin", "referer", "cookie", "user-agent", "accept", "accept-language"
         ]
-        for (name, value) in headers {
-            if skip.contains(name) { continue }
-            if name == "origin" {
-                req.setValue("https://" + Self.targetHost, forHTTPHeaderField: "Origin")
-                continue
-            }
-            if name == "referer" {
-                req.setValue("https://" + Self.targetHost + "/", forHTTPHeaderField: "Referer")
-                continue
-            }
+        for (name, value) in headers where !skip.contains(name) && !name.hasPrefix("sec-") {
             req.setValue(value, forHTTPHeaderField: name)
         }
+        req.setValue(Self.dartUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
         if method != "GET" && method != "HEAD" {
             req.httpBody = body
         }
 
         let task = session.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
+            let retry: () -> Void = {
+                self.queue.asyncAfter(deadline: .now() + 0.35) {
+                    self.forward(conn: conn, method: method, target: target, headers: headers, body: body, attempt: attempt + 1)
+                }
+            }
+            let isApi = apiIndex != nil
             if let error = error {
-                // 网络错误：仅对幂等的 GET/HEAD 重试
-                if attempt < 2 && (method == "GET" || method == "HEAD") {
-                    self.queue.asyncAfter(deadline: .now() + 0.4) {
-                        self.forward(conn: conn, method: method, path: path, headers: headers, body: body, attempt: attempt + 1)
-                    }
+                let maxAttempt = isApi ? Self.apiHosts.count - 1 : 1
+                if attempt < maxAttempt {
+                    retry()
                     return
                 }
                 self.respond(conn, status: 502, reason: "Bad Gateway", headers: [("Content-Type", "text/plain")], body: Data("proxy error: \(error.localizedDescription)".utf8), headOnly: method == "HEAD")
@@ -212,31 +265,28 @@ final class LocalProxyServer {
                 self.respond(conn, status: 502, reason: "Bad Gateway", headers: [("Content-Type", "text/plain")], body: Data("bad response".utf8), headOnly: method == "HEAD")
                 return
             }
-            // 站点节点偶尔返回 502/503，换一个节点重试
-            if (http.statusCode == 502 || http.statusCode == 503) && attempt < 3 {
-                self.queue.asyncAfter(deadline: .now() + 0.45) {
-                    self.forward(conn: conn, method: method, path: path, headers: headers, body: body, attempt: attempt + 1)
+            // 站点线路偶尔 502/503/404（不同线路负载不同）：换下一条线路重试
+            let retryable = http.statusCode == 502 || http.statusCode == 503 || (isApi && http.statusCode == 404)
+            if retryable {
+                let maxAttempt = isApi ? Self.apiHosts.count - 1 : 2
+                if attempt < maxAttempt {
+                    retry()
+                    return
                 }
-                return
             }
-            var outData = data ?? Data()
-            var contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+            let outData = data ?? Data()
             var respHeaders: [(String, String)] = []
-            if pathOnly == "/main.dart.js" {
-                if let text = String(data: outData, encoding: .utf8) {
-                    outData = Data(Self.patch(text: text, token: tokenNow).utf8)
-                    contentType = "text/javascript; charset=utf-8"
-                }
-                respHeaders.append(("Cache-Control", "no-store, no-cache, must-revalidate"))
-                respHeaders.append(("Pragma", "no-cache"))
-            }
+            respHeaders.append(("Content-Type", http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"))
             if let cr = http.value(forHTTPHeaderField: "Content-Range") {
                 respHeaders.append(("Content-Range", cr))
             }
             if let ar = http.value(forHTTPHeaderField: "Accept-Ranges") {
                 respHeaders.append(("Accept-Ranges", ar))
             }
-            respHeaders.append(("Content-Type", contentType))
+            respHeaders.append(("Access-Control-Allow-Origin", "*"))
+            respHeaders.append(("Access-Control-Allow-Headers", "*"))
+            respHeaders.append(("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS"))
+            respHeaders.append(("Cache-Control", "no-store"))
             self.respond(conn, status: http.statusCode, reason: Self.reason(for: http.statusCode), headers: respHeaders, body: outData, headOnly: method == "HEAD")
         }
         task.resume()
@@ -275,17 +325,5 @@ final class LocalProxyServer {
         case 503: return "Service Unavailable"
         default: return "OK"
         }
-    }
-
-    // MARK: - 注入
-
-    /// 将 main.dart.js 里请求体的 token 拼接替换为固定 token
-    static func patch(text: String, token: String) -> String {
-        guard text.contains(tokenAnchor) else { return text }
-        let safe = token.filter { ch in
-            ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == "."
-        }
-        let replacement = "b=\"\(safe)\""
-        return text.replacingOccurrences(of: tokenAnchor, with: replacement)
     }
 }

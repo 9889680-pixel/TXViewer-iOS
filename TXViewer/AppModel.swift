@@ -9,85 +9,64 @@ final class AppModel: ObservableObject {
         case failed(String)
     }
 
+    /// 糖心账号 token（由 box splash 取到，打开 App 立即注入）
+    static let bakedToken = "U_c39087751e799e67077ebd11f17040af_87185097"
+
     @Published var phase: Phase = .loading
-    @Published var statusText: String = "正在获取凭证…"
+    @Published var token: String = AppModel.bakedToken
     @Published var reloadTrigger: Int = 0
 
     let proxy = LocalProxyServer()
-    private var token: String = ""
-    private var tokenFetchedAt: Date?
     private var started = false
-    private var proxyStarted = false
+    private var refreshing = false
+    private var lastInvalidHandled = Date.distantPast
 
     func startIfNeeded() {
         guard !started else { return }
         started = true
-        fetchAndStart()
-    }
-
-    func retry() {
-        started = true
-        fetchAndStart()
-    }
-
-    func enterGuestMode() {
-        token = ""
-        tokenFetchedAt = nil
-        proxy.setToken("")
         startProxy()
     }
 
-    /// 回到前台时按需刷新 token（10 分钟内不重复请求）
-    func handleForeground() {
-        guard case .ready = phase, !token.isEmpty else { return }
-        let age = Date().timeIntervalSince(tokenFetchedAt ?? .distantPast)
-        if age < 600 { return }
-        Task {
-            if let fresh = try? await TokenService.fetchToken(), !fresh.isEmpty {
-                tokenFetchedAt = Date()
-                if fresh != token {
-                    token = fresh
-                    proxy.setToken(fresh)
-                    reloadTrigger += 1
-                }
-            }
+    func retry() {
+        if case .ready = phase {
+            reloadTrigger += 1
+        } else {
+            startProxy()
         }
     }
 
-    private func fetchAndStart() {
-        phase = .loading
-        statusText = "正在获取凭证…"
+    /// 回到前台时顺手从 splash 拉一次最新 token
+    func handleForeground() {
+        guard case .ready = phase else { return }
+        refreshTokenInBackground()
+    }
+
+    /// 页面提示 token 失效（接口返回 2002 未登录）：自动从 splash 重取 token 并刷新页面
+    func handleTokenInvalid() {
+        let now = Date()
+        if now.timeIntervalSince(lastInvalidHandled) < 20 { return }
+        lastInvalidHandled = now
         Task {
-            do {
-                let fetched = try await TokenService.fetchToken()
-                token = fetched
-                tokenFetchedAt = Date()
-                proxy.setToken(fetched)
-                startProxy()
-            } catch {
-                phase = .failed(error.localizedDescription)
+            if let fresh = try? await TokenService.fetchToken(), !fresh.isEmpty, fresh != token {
+                token = fresh
+                reloadTrigger += 1
             }
         }
     }
 
     private func startProxy() {
-        statusText = "正在启动本地服务…"
         phase = .loading
-        if proxyStarted {
-            // proxy 已启动过，直接复用
-            let port = proxy.port
-            if port != 0, let url = URL(string: "http://127.0.0.1:\(port)/#/home") {
-                phase = .ready(url)
-                reloadTrigger += 1
-                return
-            }
+        if proxy.port != 0, let url = URL(string: "http://127.0.0.1:\(proxy.port)/") {
+            phase = .ready(url)
+            refreshTokenInBackground()
+            return
         }
-        proxyStarted = true
         proxy.start(ready: { [weak self] port in
             Task { @MainActor in
                 guard let self = self else { return }
-                if let url = URL(string: "http://127.0.0.1:\(port)/#/home") {
+                if let url = URL(string: "http://127.0.0.1:\(port)/") {
                     self.phase = .ready(url)
+                    self.refreshTokenInBackground()
                 } else {
                     self.phase = .failed("本地地址无效")
                 }
@@ -97,5 +76,17 @@ final class AppModel: ObservableObject {
                 self?.phase = .failed(message)
             }
         })
+    }
+
+    private func refreshTokenInBackground() {
+        guard !refreshing else { return }
+        refreshing = true
+        Task {
+            if let fresh = try? await TokenService.fetchToken(), !fresh.isEmpty, fresh != token {
+                token = fresh
+                reloadTrigger += 1
+            }
+            refreshing = false
+        }
     }
 }
