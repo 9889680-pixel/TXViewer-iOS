@@ -155,7 +155,7 @@ final class LocalProxyServer {
 
     // MARK: - 转发
 
-    private func forward(conn: NWConnection, method: String, path: String, headers: [(String, String)], body: Data) {
+    private func forward(conn: NWConnection, method: String, path: String, headers: [(String, String)], body: Data, attempt: Int = 0) {
         let pathOnly = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
 
         // 禁用 Service Worker，防止其缓存未改写的 main.dart.js
@@ -198,11 +198,25 @@ final class LocalProxyServer {
         let task = session.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
             if let error = error {
+                // 网络错误：仅对幂等的 GET/HEAD 重试
+                if attempt < 2 && (method == "GET" || method == "HEAD") {
+                    self.queue.asyncAfter(deadline: .now() + 0.4) {
+                        self.forward(conn: conn, method: method, path: path, headers: headers, body: body, attempt: attempt + 1)
+                    }
+                    return
+                }
                 self.respond(conn, status: 502, reason: "Bad Gateway", headers: [("Content-Type", "text/plain")], body: Data("proxy error: \(error.localizedDescription)".utf8), headOnly: method == "HEAD")
                 return
             }
             guard let http = response as? HTTPURLResponse else {
                 self.respond(conn, status: 502, reason: "Bad Gateway", headers: [("Content-Type", "text/plain")], body: Data("bad response".utf8), headOnly: method == "HEAD")
+                return
+            }
+            // 站点节点偶尔返回 502/503，换一个节点重试
+            if (http.statusCode == 502 || http.statusCode == 503) && attempt < 3 {
+                self.queue.asyncAfter(deadline: .now() + 0.45) {
+                    self.forward(conn: conn, method: method, path: path, headers: headers, body: body, attempt: attempt + 1)
+                }
                 return
             }
             var outData = data ?? Data()

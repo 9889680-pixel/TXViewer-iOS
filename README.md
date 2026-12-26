@@ -11,7 +11,8 @@
    把页面请求原样转发到 `https://txxkl7s60j.com`。
    - 对 `/main.dart.js` 做一处改写，把请求体里的 token 拼接
      `b=b!=null?b.e+"_"+b.a:""` 替换成 `b="<token>"`，使网页内所有 `/txapi/*` 请求都带糖心 token；
-   - `/flutter_service_worker.js` 返回 404，防止 Service Worker 缓存未改写的 `main.dart.js`。
+   - `/flutter_service_worker.js` 返回 404，防止 Service Worker 缓存未改写的 `main.dart.js`；
+   - 上游返回 502/503 时换节点自动重试（该站源站节点间歇性 503）。
 3. **WebView**：WKWebView 加载 `http://127.0.0.1:<port>/#/home`，前台回到 App 且超过 10 分钟会重新取 token，变化时自动 reload。
 4. token 获取失败时显示“重试 / 以游客模式进入”。
 
