@@ -45,4 +45,3 @@ targets:
         UIStatusBarStyle: UIStatusBarStyleLightContent
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
